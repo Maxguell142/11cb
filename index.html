@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aventura 1° CB — Lengua, Carpintería y Artística</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@500;700;800;900&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="app/styles.css" />
+</head>
+<body>
+  <canvas id="confetti-canvas" aria-hidden="true"></canvas>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button id="btn-home" class="brand-btn" title="Volver al inicio">
+        <span class="brand-logo">🚀</span>
+        <span class="brand-text">
+          <strong>Aventura 1° CB</strong>
+          <small>Lengua • Carpintería • Artística</small>
+        </span>
+      </button>
+
+      <div class="hud-pills">
+        <button id="btn-student" class="hud-pill hud-btn hud-student" title="Cambiar alumno o ver perfiles guardados">
+          <span id="hud-student-avatar">👤</span>
+          <strong id="hud-student-name">Entrar</strong>
+          <small id="hud-student-action">• Cambiar</small>
+        </button>
+        <div class="hud-pill hud-xp" title="Puntos de experiencia ganados">
+          <span>⭐</span>
+          <strong id="hud-xp-val">0</strong>
+          <small>XP</small>
+        </div>
+        <div class="hud-pill hud-streak" title="Respuestas seguidas correctas">
+          <span>🔥</span>
+          <strong id="hud-streak-val">0</strong>
+          <small>Racha</small>
+        </div>
+        <button id="btn-badges" class="hud-pill hud-btn" title="Ver mis medallas y logros">
+          <span>🏆</span>
+          <strong id="hud-badges-val">0</strong>
+          <small>Logros</small>
+        </button>
+        <button id="btn-ai" class="hud-pill hud-btn hud-ai" title="Tutor IA con NVIDIA Nemotron: ordena los temas para repasar">
+          <span>🤖</span>
+          <strong>Tutor IA</strong>
+          <small id="hud-ai-badge"></small>
+        </button>
+        <button id="btn-sound" class="hud-pill hud-btn" title="Activar o silenciar sonidos">
+          <span id="sound-icon">🔊</span>
+          <small id="sound-label">Sonido</small>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app-root" class="app-root">
+    <!-- Contenido dinámico renderizado por app/engine.js -->
+  </main>
+
+  <!-- Modal de Logros / Guía Rápida -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-title">🏆 Mis Logros</h2>
+        <button id="modal-close" class="icon-close" aria-label="Cerrar">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Scripts en orden (compatibles con file:// y http:// sin CORS) -->
+  <script src="app/sound.js"></script>
+  <script src="app/db.js"></script>
+  <script src="app/ai.js"></script>
+  <script src="app/illustrations.js"></script>
+  <script src="app/data-lengua.js"></script>
+  <script src="app/data-carpinteria.js"></script>
+  <script src="app/data-artistica.js"></script>
+  <script src="app/sim-exam.js"></script>
+  <script src="app/engine.js"></script>
+</body>
+</html>
