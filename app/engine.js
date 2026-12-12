@@ -36,6 +36,8 @@
     sessionAiReport: null,
     sessionAiLoading: false,
     sessionAiError: null,
+    sessionAiServerConfigured: null,
+    sessionAiServerChecking: false,
     simExam: null,
     simExamAnswers: [],
     simExamResult: null,
@@ -1449,7 +1451,27 @@
     const mIdx = subj.missions.findIndex((m) => m.id === nav.missionId);
     const nextMission = subj.missions[mIdx + 1];
     const mistakes = nav.sessionMistakes || [];
-    const hasKey = !!(window.APP.ai && window.APP.ai.getConfig().apiKey);
+    const localKey = !!(window.APP.ai && window.APP.ai.getConfig().apiKey);
+    const hasKey = localKey || nav.sessionAiServerConfigured === true;
+
+    if (
+      nav.sessionAiServerConfigured === null &&
+      !nav.sessionAiServerChecking &&
+      window.APP.ai &&
+      typeof window.APP.ai.getServerConfigStatus === 'function'
+    ) {
+      nav.sessionAiServerChecking = true;
+      window.APP.ai.getServerConfigStatus()
+        .then((config) => {
+          nav.sessionAiServerConfigured = config.configured === true;
+          nav.sessionAiServerChecking = false;
+          if (nav.view === 'celebrate') render();
+        })
+        .catch(() => {
+          nav.sessionAiServerConfigured = false;
+          nav.sessionAiServerChecking = false;
+        });
+    }
 
     let aiSectionHtml = '';
     if (mistakes.length === 0) {
