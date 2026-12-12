@@ -60,7 +60,7 @@ function runPowerShell(script, payload, filePath, action) {
 
 async function saveApiKey(apiKey, filePath) {
   if (process.env.VERCEL || ENV_API_KEY()) {
-    throw new Error('En Vercel la clave se configura con la variable NVIDIA_API_KEY.');
+    return;
   }
   const targetPath = filePath || KEY_FILE;
   await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
