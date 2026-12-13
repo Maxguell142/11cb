@@ -674,39 +674,55 @@
 
     if (mode === 'true_false') {
       const items = [];
-      let orderedFacts = permutationAt(facts, version);
-      if (activity.type === 'multi_select') {
-        const trueFacts = selectVariantItems(facts.filter((fact) => fact.truth), 2, version);
-        const falseFacts = selectVariantItems(facts.filter((fact) => !fact.truth), 2, version);
-        orderedFacts = permutationAt(trueFacts.concat(falseFacts), version);
-      }
-      for (const fact of orderedFacts) {
+      const seenStatements = new Set();
+      const addItem = (statement, answer) => {
+        const cleanStatement = String(statement || '').replace(/\s+/g, ' ').trim();
+        if (!cleanStatement || seenStatements.has(cleanStatement)) return;
+        seenStatements.add(cleanStatement);
+        items.push({ statement: cleanStatement, answer });
+      };
+      const orderedFacts = permutationAt(facts, version);
+
+      orderedFacts.forEach((fact) => {
+        if (items.filter((item) => item.answer).length >= 2) return;
+        addItem(fact.statementFor(fact.answer), true);
+      });
+
+      orderedFacts.forEach((fact) => {
+        if (items.filter((item) => !item.answer).length >= 2) return;
         if (fact.truth !== undefined && activity.type === 'multi_select') {
-          items.push({
-            statement: fact.statementFor(fact.answer),
-            answer: fact.truth
-          });
-        } else {
-          items.push({
-            statement: fact.statementFor(fact.answer),
-            answer: true
-          });
-          const wrongValue = (fact.distractors || []).find((value) => value !== fact.answer);
-          if (wrongValue) {
-            items.push({
-              statement: fact.statementFor(wrongValue),
-              answer: false
-            });
-          }
+          addItem(fact.statementFor(fact.answer), false);
+          return;
         }
-        if (items.length >= 4) break;
+        const wrongValue = distinctStrings(fact.distractors || [])
+          .find((value) => value !== fact.answer);
+        if (wrongValue) addItem(fact.statementFor(wrongValue), false);
+      });
+
+      if (activity.type === 'multi_select') {
+        items.splice(0, items.length);
+        seenStatements.clear();
+        const trueFacts = orderedFacts.filter((fact) => fact.truth);
+        const falseFacts = orderedFacts.filter((fact) => !fact.truth);
+        trueFacts.slice(0, 2).forEach((fact) => {
+          addItem(fact.statementFor(fact.answer), true);
+        });
+        falseFacts.slice(0, 2).forEach((fact) => {
+          addItem(fact.statementFor(fact.answer), false);
+        });
       }
+
+      const finalItems = items.length >= 4
+        ? items
+        : items.filter((item, index) => (
+          items.findIndex((candidate) => candidate.statement === item.statement) === index
+        ));
       return {
         ...base,
         type: 'true_false',
         prompt: 'Leé cada afirmación y decidí si es verdadera o falsa.',
         subprompt: 'Clasificá todas las afirmaciones.',
-        items
+        items: permutationAt(finalItems, version).slice(0, 4)
       };
     }
 
@@ -840,9 +856,9 @@
   }
 
   function variantActivity(sourceActivity, version, subjectId) {
-    const activity = contentVariantActivity(sourceActivity, version, subjectId);
-    const sequence = EXERCISE_MODE_SEQUENCES[activity.type] || [activity.type];
-    return makeModeActivity(activity, sequence[version % sequence.length], version, subjectId);
+    // Keep the original mechanic for every activity. Converting an exercise into
+    // another mechanic can combine unrelated facts and create false or repeated answers.
+    return contentVariantActivity(sourceActivity, version, subjectId);
   }
 
   function nextActivityVersion(subjectId, activityNum) {
