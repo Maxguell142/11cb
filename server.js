@@ -64,6 +64,96 @@ function isClearlyNonAnswer(answer) {
     new Set(['puede ser', 'tal vez', 'quizas', 'no se', 'no lo se', 'no entiendo', 'no recuerdo']).has(normalized);
 }
 
+function getSupabaseConfig() {
+  const url = process.env.SUPABASE_URL;
+  const secretKey = process.env.SUPABASE_SECRET_KEY;
+  const apiKey = secretKey || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !apiKey) return null;
+  return {
+    url: url.replace(/\/+$/, ''),
+    apiKey,
+    authorizationToken: secretKey ? null : apiKey
+  };
+}
+
+function normalizeStudentId(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, '_');
+}
+
+async function requestSupabase(pathname, options) {
+  const config = getSupabaseConfig();
+  if (!config) {
+    const error = new Error('Supabase no está configurado en el servidor.');
+    error.code = 'SUPABASE_NOT_CONFIGURED';
+    throw error;
+  }
+
+  const response = await fetch(`${config.url}/rest/v1/${pathname}`, {
+    ...options,
+    headers: {
+      apikey: config.apiKey,
+      ...(config.authorizationToken
+        ? { Authorization: `Bearer ${config.authorizationToken}` }
+        : {}),
+      'Content-Type': 'application/json',
+      ...(options && options.headers)
+    }
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`Supabase respondió HTTP ${response.status}: ${text.slice(0, 500)}`);
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+function studentFromRow(row) {
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+  return {
+    ...payload,
+    id: row.id,
+    name: row.name,
+    createdAt: row.created_at || payload.createdAt,
+    updatedAt: row.updated_at || payload.updatedAt
+  };
+}
+
+function studentToRow(student) {
+  const now = new Date().toISOString();
+  return {
+    id: student.id,
+    name: student.name,
+    payload: student,
+    created_at: student.createdAt || now,
+    updated_at: now
+  };
+}
+
+function validateStudent(student) {
+  if (
+    !student ||
+    typeof student !== 'object' ||
+    typeof student.name !== 'string' ||
+    student.name.trim().length < 1 ||
+    student.name.trim().length > 28 ||
+    typeof student.id !== 'string' ||
+    normalizeStudentId(student.name) !== student.id ||
+    !Number.isFinite(Number(student.xp)) ||
+    !student.completed ||
+    typeof student.completed !== 'object' ||
+    !student.attempts ||
+    typeof student.attempts !== 'object' ||
+    JSON.stringify(student).length > 1024 * 1024
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function evaluateExamAnswer(question, subjectTitle, apiKey) {
   const messages = [
     {
@@ -160,6 +250,137 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'GET' && urlPath === '/api/health') {
     sendJson(res, 200, { ok: true, proxy: 'nvidia-rerank' });
+    return;
+  }
+
+  if (urlPath === '/api/students') {
+    const requestUrl = new URL(req.url || '/api/students', 'http://localhost');
+    const supabaseConfig = getSupabaseConfig();
+
+    if (req.method === 'GET' && requestUrl.searchParams.has('status')) {
+      sendJson(res, 200, { configured: Boolean(supabaseConfig) });
+      return;
+    }
+
+    if (!supabaseConfig) {
+      sendJson(res, 503, {
+        code: 'SUPABASE_NOT_CONFIGURED',
+        error: 'El almacenamiento compartido no está configurado. Los perfiles siguen guardándose en este navegador.'
+      });
+      return;
+    }
+
+    try {
+      if (req.method === 'GET') {
+        const studentId = requestUrl.searchParams.get('id');
+        const params = new URLSearchParams({
+          select: 'id,name,payload,created_at,updated_at',
+          order: 'updated_at.desc'
+        });
+        if (studentId) {
+          if (normalizeStudentId(studentId) !== studentId) {
+            sendJson(res, 400, { error: 'El nombre de usuario no es válido.' });
+            return;
+          }
+          params.set('id', `eq.${studentId}`);
+          params.set('limit', '1');
+        }
+        const rows = await requestSupabase(`students?${params}`);
+        sendJson(res, 200, studentId
+          ? (rows[0] ? studentFromRow(rows[0]) : null)
+          : rows.map(studentFromRow));
+        return;
+      }
+
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Método no permitido.' });
+        return;
+      }
+
+      const body = JSON.parse((await readBody(req)) || '{}');
+      if (body.action === 'login') {
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        const id = normalizeStudentId(name);
+        if (!name || name.length > 28 || !id) {
+          sendJson(res, 400, { error: 'Ingresá un nombre de hasta 28 caracteres.' });
+          return;
+        }
+
+        const query = new URLSearchParams({
+          select: 'id,name,payload,created_at,updated_at',
+          id: `eq.${id}`,
+          limit: '1'
+        });
+        const existingRows = await requestSupabase(`students?${query}`);
+        if (existingRows[0]) {
+          sendJson(res, 200, studentFromRow(existingRows[0]));
+          return;
+        }
+
+        const now = new Date().toISOString();
+        const student = {
+          id,
+          name,
+          avatar: typeof body.avatar === 'string' && ['🚀', '🦊', '🐼', '🦁', '🐙', '⚡', '🎨', '🪚'].includes(body.avatar)
+            ? body.avatar
+            : '🚀',
+          xp: 0,
+          streak: 0,
+          bestStreak: 0,
+          completed: {},
+          attempts: {},
+          muted: false,
+          createdAt: now,
+          updatedAt: now
+        };
+        const insertedRows = await requestSupabase('students?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+          body: JSON.stringify(studentToRow(student))
+        });
+        if (insertedRows[0]) {
+          sendJson(res, 200, studentFromRow(insertedRows[0]));
+          return;
+        }
+        const concurrentRows = await requestSupabase(`students?${query}`);
+        sendJson(res, 200, concurrentRows[0] ? studentFromRow(concurrentRows[0]) : student);
+        return;
+      }
+
+      if (body.action === 'save') {
+        if (!validateStudent(body.student)) {
+          sendJson(res, 400, { error: 'El perfil del alumno tiene datos inválidos.' });
+          return;
+        }
+        const rows = await requestSupabase('students?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+          body: JSON.stringify(studentToRow(body.student))
+        });
+        sendJson(res, 200, rows[0] ? studentFromRow(rows[0]) : body.student);
+        return;
+      }
+
+      if (body.action === 'delete') {
+        if (typeof body.id !== 'string' || normalizeStudentId(body.id) !== body.id) {
+          sendJson(res, 400, { error: 'El usuario indicado no es válido.' });
+          return;
+        }
+        const params = new URLSearchParams({ id: `eq.${body.id}` });
+        await requestSupabase(`students?${params}`, { method: 'DELETE' });
+        sendJson(res, 200, { deleted: true });
+        return;
+      }
+
+      sendJson(res, 400, { error: 'La acción solicitada no es válida.' });
+    } catch (err) {
+      if (err.code === 'SUPABASE_NOT_CONFIGURED') {
+        sendJson(res, 503, { code: err.code, error: err.message });
+        return;
+      }
+      console.error('Error de almacenamiento de perfiles en Supabase:', err.message);
+      sendJson(res, 502, { error: 'No se pudieron guardar o cargar los perfiles en Supabase. Revisá la conexión y volvé a intentar.' });
+    }
     return;
   }
 

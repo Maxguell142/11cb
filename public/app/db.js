@@ -12,6 +12,9 @@
   const AVATARS = ['🚀', '🦊', '🐼', '🦁', '🐙', '⚡', '🎨', '🪚'];
 
   let dbInstance = null;
+  let cloudConfigured = null;
+  let storageMode = 'checking';
+  let storageMessage = '';
 
   function normalizeId(name) {
     return String(name || '')
@@ -65,8 +68,92 @@
     } catch (_) {}
   }
 
+  async function apiRequest(path, options) {
+    let response;
+    try {
+      response = await fetch(path, options);
+    } catch (err) {
+      throw new Error('No se pudo conectar con el almacenamiento de perfiles.');
+    }
+
+    let data;
+    try {
+      data = await response.json();
+    } catch (err) {
+      throw new Error('El servidor devolvió una respuesta inválida al gestionar perfiles.');
+    }
+    if (!response.ok) {
+      throw new Error(data.error || 'No se pudo completar la operación de perfiles.');
+    }
+    return data;
+  }
+
+  async function isCloudConfigured() {
+    if (cloudConfigured !== null) return cloudConfigured;
+
+    try {
+      const response = await fetch('/api/students?status=1');
+      if (response.status === 404) {
+        cloudConfigured = false;
+        storageMode = 'local';
+        storageMessage = 'El servidor de perfiles no está disponible; los datos quedan guardados solo en este navegador.';
+        return false;
+      }
+
+      const status = await response.json();
+      if (!response.ok || typeof status.configured !== 'boolean') {
+        throw new Error(status.error || 'No se pudo consultar la configuración de perfiles.');
+      }
+      cloudConfigured = status.configured;
+      storageMode = cloudConfigured ? 'cloud' : 'local';
+      storageMessage = cloudConfigured
+        ? ''
+        : 'Supabase aún no está conectado; los perfiles se guardan solo en este navegador.';
+      return cloudConfigured;
+    } catch (err) {
+      if (err instanceof TypeError) {
+        cloudConfigured = false;
+        storageMode = 'local';
+        storageMessage = 'No se pudo contactar el servidor; los perfiles se guardan solo en este navegador.';
+        return false;
+      }
+      storageMode = 'error';
+      storageMessage = err.message || 'No se pudo consultar el almacenamiento de perfiles.';
+      throw err;
+    }
+  }
+
+  function getStorageStatus() {
+    return { mode: storageMode, message: storageMessage };
+  }
+
+  function writeLocalStudent(student) {
+    const fallback = readFallbackAll();
+    fallback[student.id] = student;
+    writeFallbackAll(fallback);
+  }
+
   async function listStudents() {
     const fallbackList = Object.values(readFallbackAll());
+    if (await isCloudConfigured()) {
+      const remoteStudents = await apiRequest('/api/students');
+      const remoteIds = new Set(remoteStudents.map((student) => student.id));
+      for (const student of fallbackList) {
+        if (!remoteIds.has(student.id)) {
+          const migrated = await apiRequest('/api/students', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'save', student })
+          });
+          remoteStudents.push(migrated);
+        }
+      }
+      remoteStudents.sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || '')
+      );
+      return remoteStudents;
+    }
+
     const db = await openDB();
     if (!db) {
       return fallbackList.sort((a, b) =>
@@ -97,6 +184,11 @@
   async function getStudent(id) {
     const cleanId = normalizeId(id);
     if (!cleanId) return null;
+    if (await isCloudConfigured()) {
+      const student = await apiRequest(`/api/students?id=${encodeURIComponent(cleanId)}`);
+      if (student) writeLocalStudent(student);
+      return student;
+    }
     const db = await openDB();
     if (!db) {
       return readFallbackAll()[cleanId] || null;
@@ -115,13 +207,21 @@
 
   async function saveStudent(student) {
     if (!student || !student.id) return student;
+    student.completed = student.completed || {};
+    student.attempts = student.attempts || {};
     student.updatedAt = new Date().toISOString();
 
-    // Always mirror in localStorage fallback for extra safety
-    const fallback = readFallbackAll();
-    fallback[student.id] = student;
-    writeFallbackAll(fallback);
+    if (await isCloudConfigured()) {
+      const saved = await apiRequest('/api/students', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'save', student })
+      });
+      writeLocalStudent(saved);
+      return saved;
+    }
 
+    writeLocalStudent(student);
     const db = await openDB();
     if (!db) return student;
     return new Promise((resolve) => {
@@ -134,6 +234,13 @@
 
   async function deleteStudent(id) {
     const cleanId = normalizeId(id);
+    if (await isCloudConfigured()) {
+      await apiRequest('/api/students', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id: cleanId })
+      });
+    }
     const fallback = readFallbackAll();
     delete fallback[cleanId];
     writeFallbackAll(fallback);
@@ -155,7 +262,18 @@
   async function loginOrCreate(rawName, chosenAvatar) {
     const cleanName = String(rawName || '').trim();
     const id = normalizeId(cleanName);
-    if (!id) return null;
+    if (!id || cleanName.length > 28) return null;
+
+    if (await isCloudConfigured()) {
+      const student = await apiRequest('/api/students', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'login', name: cleanName, avatar: chosenAvatar })
+      });
+      writeLocalStudent(student);
+      setLastStudentId(student.id);
+      return student;
+    }
 
     let existing = await getStudent(id);
     if (existing) {
@@ -245,6 +363,7 @@
   window.APP.db = {
     AVATARS,
     normalizeId,
+    getStorageStatus,
     listStudents,
     getStudent,
     saveStudent,

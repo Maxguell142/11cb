@@ -42,7 +42,9 @@
     simExamAnswers: [],
     simExamResult: null,
     simExamSubmitting: false,
-    simExamError: null
+    simExamError: null,
+    activityVersions: {},
+    persistenceError: null
   };
 
   // Per-question transient UI state
@@ -64,8 +66,23 @@
 
   function saveState() {
     if (state && state.id && window.APP.db) {
-      window.APP.db.saveStudent(state).then(() => refreshStudentCache());
+      return window.APP.db.saveStudent(state)
+        .then((savedStudent) => {
+          const studentToCache = savedStudent || state;
+          const index = cachedStudents.findIndex((student) => student.id === studentToCache.id);
+          if (index >= 0) cachedStudents[index] = studentToCache;
+          else cachedStudents.push(studentToCache);
+          if (nav.persistenceError) {
+            nav.persistenceError = null;
+            render();
+          }
+        })
+        .catch((err) => {
+          nav.persistenceError = err.message || 'No se pudo guardar el progreso.';
+          render();
+        });
     }
+    return Promise.resolve();
   }
 
   async function refreshStudentCache() {
@@ -126,8 +143,725 @@
     document.getElementById('sound-label').textContent = state.muted ? 'Silencio' : 'Sonido';
   }
 
-  function initQuestionState(activity) {
+  function permutationCount(length) {
+    let count = 1;
+    for (let i = 2; i <= length; i++) {
+      count = Math.min(120, count * i);
+    }
+    return count;
+  }
+
+  function permutationAt(items, index) {
+    const remaining = items.slice();
+    const result = [];
+    let permutationIndex = index % permutationCount(remaining.length);
+
+    while (remaining.length) {
+      const blockSize = permutationCount(remaining.length - 1);
+      const selectedIndex = Math.floor(permutationIndex / blockSize);
+      permutationIndex %= blockSize;
+      result.push(remaining.splice(selectedIndex, 1)[0]);
+    }
+
+    return result;
+  }
+
+  function selectVariantItems(items, count, version) {
+    if (!items.length || count >= items.length) return items.slice();
+    const start = version % items.length;
+    return Array.from({ length: count }, (_, index) => items[(start + index) % items.length]);
+  }
+
+  function uniqueByText(items, excludedTexts) {
+    const seen = new Set(excludedTexts || []);
+    return items.filter((item) => {
+      if (!item || !item.text || seen.has(item.text)) return false;
+      seen.add(item.text);
+      return true;
+    });
+  }
+
+  function getWrongOptionPool(subjectId) {
+    const subject = window.APP.subjects[subjectId];
+    if (!subject) return [];
+    return uniqueByText(subject.activities.flatMap((activity) => {
+      if (activity.type === 'multiple_choice') {
+        return activity.options.filter((_, index) => index !== activity.correct);
+      }
+      if (activity.type === 'multi_select') {
+        return activity.options.filter((_, index) => !activity.correctIndices.includes(index));
+      }
+      return [];
+    }));
+  }
+
+  function applyFillBlankTemplate(activity, subjectId, version) {
+    const templates = window.APP.exerciseVariants &&
+      window.APP.exerciseVariants.fillBlanks[`${subjectId}-${activity.num}`];
+    if (!templates || !templates[version]) return;
+
+    const answers = activity.segments.filter((segment) => typeof segment === 'object');
+    activity.segments = templates[version].split(/(\{\d+\})/g).map((part) => {
+      const placeholder = /^\{(\d+)\}$/.exec(part);
+      if (!placeholder) return part;
+      const answerIndex = Number(placeholder[1]);
+      if (!answers[answerIndex]) {
+        throw new Error(`Falta la respuesta ${answerIndex} en ${subjectId}-${activity.num}.`);
+      }
+      return { ...answers[answerIndex] };
+    });
+  }
+
+  function contentVariantActivity(sourceActivity, version, subjectId) {
+    const activity = JSON.parse(JSON.stringify(sourceActivity));
+    const key = `${subjectId}-${activity.num}`;
+    const subject = window.APP.subjects[subjectId];
+
+    if (activity.type === 'multiple_choice') {
+      const correctOption = activity.options[activity.correct];
+      const wrongOptions = getWrongOptionPool(subjectId)
+        .filter((option) => option.text !== correctOption.text);
+      const alternateWrongOptions = selectVariantItems(wrongOptions, activity.options.length - 1, version);
+      if (alternateWrongOptions.length === activity.options.length - 1) {
+        activity.options = [correctOption].concat(alternateWrongOptions);
+      }
+      activity.options = permutationAt(activity.options, version);
+      activity.correct = activity.options.indexOf(correctOption);
+    } else if (activity.type === 'multi_select') {
+      const correctOptions = activity.correctIndices.map((index) => activity.options[index]);
+      const correctTexts = new Set(correctOptions.map((option) => option.text));
+      const wrongOptions = getWrongOptionPool(subjectId)
+        .filter((option) => !correctTexts.has(option.text));
+      const alternateWrongOptions = selectVariantItems(
+        wrongOptions,
+        activity.options.length - correctOptions.length,
+        version
+      );
+      if (alternateWrongOptions.length === activity.options.length - correctOptions.length) {
+        activity.options = correctOptions.concat(alternateWrongOptions);
+      }
+      const correctTextSet = new Set(correctTexts);
+      activity.options = permutationAt(activity.options, version);
+      activity.correctIndices = activity.options
+        .map((option, index) => correctTextSet.has(option.text) ? index : -1)
+        .filter((index) => index !== -1);
+    } else if (activity.type === 'fill_blanks') {
+      applyFillBlankTemplate(activity, subjectId, version);
+      const answers = activity.segments
+        .filter((segment) => typeof segment === 'object')
+        .map((segment) => segment.answer);
+      const subjectDistractors = uniqueByText(
+        subject.activities
+          .filter((candidate) => candidate.type === 'fill_blanks')
+          .flatMap((candidate) => (candidate.distractors || []).map((text) => ({ text }))),
+        answers
+      );
+      const selectedDistractors = selectVariantItems(
+        subjectDistractors,
+        (activity.distractors || []).length,
+        version
+      );
+      if (selectedDistractors.length === (activity.distractors || []).length) {
+        activity.distractors = selectedDistractors.map((option) => option.text);
+      }
+    } else if (activity.type === 'highlight_words') {
+      const targetTokens = [];
+      activity.paragraphs.forEach((paragraph, paragraphIndex) => {
+        const markedWords = /\[\[([^\]|]+)\|([^\]]+)\]\]/g;
+        let match;
+        while ((match = markedWords.exec(paragraph)) !== null) {
+          targetTokens.push({
+            paragraphIndex,
+            wordIndex: targetTokens.length,
+            text: match[1],
+            tag: match[2]
+          });
+        }
+      });
+      const selectedTargets = new Set(
+        selectVariantItems(targetTokens, Math.min(12, targetTokens.length), version)
+          .map((target) => target.wordIndex)
+      );
+      let wordIndex = 0;
+      activity.paragraphs = activity.paragraphs.map((paragraph) => (
+        paragraph.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, (marked, word, tag) => {
+          const keepTarget = selectedTargets.has(wordIndex);
+          wordIndex++;
+          return keepTarget ? marked : word;
+        })
+      ));
+      activity.minRequired = Math.min(12, targetTokens.length);
+      const paragraphPermutations = permutationCount(activity.paragraphs.length);
+      activity.paragraphs = permutationAt(activity.paragraphs, version);
+      activity.brushes = permutationAt(
+        activity.brushes,
+        Math.floor(version / paragraphPermutations)
+      );
+    } else if (activity.type === 'classify') {
+      const variants = window.APP.exerciseVariants &&
+        window.APP.exerciseVariants.classify[key];
+      if (variants) {
+        activity.items = JSON.parse(JSON.stringify(variants[version]));
+      } else if (activity.items.length > 2) {
+        const itemCount = activity.items.length <= 4 && version === 4
+          ? 2
+          : activity.items.length - 1;
+        activity.items = selectVariantItems(activity.items, itemCount, version);
+      }
+      activity.prompt = activity.prompt.replace(/\b\d+\b/g, String(activity.items.length));
+      const itemPermutations = permutationCount(activity.items.length);
+      const categoryPermutations = permutationCount(activity.categories.length);
+      activity.items = permutationAt(activity.items, version);
+      activity.categories = permutationAt(
+        activity.categories,
+        Math.floor(version / itemPermutations)
+      );
+      activity.variantLayout = Math.floor(
+        version / (itemPermutations * categoryPermutations)
+      ) % 2;
+    } else if (activity.type === 'match_pairs') {
+      const variants = window.APP.exerciseVariants &&
+        window.APP.exerciseVariants.matchPairs[key];
+      if (variants) {
+        activity.pairs = JSON.parse(JSON.stringify(variants[version]));
+      } else if (activity.pairs.length > 2) {
+        const pairCount = activity.pairs.length <= 4 && version === 4
+          ? 2
+          : activity.pairs.length - 1;
+        activity.pairs = selectVariantItems(activity.pairs, pairCount, version);
+      }
+      activity.prompt = activity.prompt.replace(/\b\d+\b/g, String(activity.pairs.length));
+      const pairPermutations = permutationCount(activity.pairs.length);
+      const rightOrder = Math.floor(version / pairPermutations) % pairPermutations;
+      const reverseSides = Math.floor(version / (pairPermutations * pairPermutations)) % 2;
+      activity.pairs = permutationAt(activity.pairs, version);
+      if (reverseSides) {
+        activity.pairs = activity.pairs.map((pair) => ({
+          left: pair.right,
+          right: pair.left
+        }));
+      }
+      activity.variantRightOrder = rightOrder;
+    } else if (activity.type === 'tag_segments') {
+      const variants = window.APP.exerciseVariants &&
+        window.APP.exerciseVariants.tagSegments[key];
+      if (variants) {
+        activity.segments = JSON.parse(JSON.stringify(variants[version]));
+      } else if (activity.segments.length > 2) {
+        activity.segments = selectVariantItems(
+          activity.segments,
+          activity.segments.length - 1,
+          version
+        );
+      }
+      const segmentPermutations = permutationCount(activity.segments.length);
+      activity.segments = permutationAt(activity.segments, version);
+      activity.tags = permutationAt(
+        activity.tags,
+        Math.floor(version / segmentPermutations)
+      );
+    } else if (activity.type === 'mix_colors') {
+      const variants = window.APP.exerciseVariants &&
+        window.APP.exerciseVariants.mixColors[key];
+      if (variants) {
+        const colorPalette = {
+          Naranja: '#f97316',
+          Verde: '#22c55e',
+          Violeta: '#8b5cf6',
+          'Rojo anaranjado': '#fb7185',
+          'Azul verdoso': '#14b8a6',
+          'Amarillo anaranjado': '#fb923c',
+          'Amarillo verdoso': '#84cc16',
+          'Azul violáceo': '#6366f1',
+          'Rojo violáceo': '#c026d3'
+        };
+        activity.mixes = JSON.parse(JSON.stringify(variants[version])).map((mix) => {
+          const isTertiary = !['Naranja', 'Verde', 'Violeta'].includes(mix.answerName);
+          const choices = isTertiary
+            ? Object.keys(colorPalette).filter((name) => !['Naranja', 'Verde', 'Violeta'].includes(name))
+            : ['Naranja', 'Verde', 'Violeta'];
+          return {
+            ...mix,
+            choices: permutationAt(
+              choices.map((name) => ({ name, hex: colorPalette[name] })),
+              version
+            )
+          };
+        });
+        activity.prompt = 'Explorá las mezclas y elegí el color que se forma en cada caso.';
+        activity.subprompt = 'Las mezclas pueden combinar dos primarios o un primario con un secundario.';
+        activity.hint = 'Los resultados dependen de los colores que combines. Pensá si el resultado es secundario o terciario.';
+      }
+      const mixPermutations = permutationCount(activity.mixes.length);
+      activity.mixes = permutationAt(activity.mixes, version);
+      activity.mixes.forEach((mix) => {
+        mix.choices = permutationAt(
+          mix.choices,
+          Math.floor(version / mixPermutations)
+        );
+      });
+    }
+
+    return activity;
+  }
+
+  const EXERCISE_MODE_SEQUENCES = {
+    multiple_choice: ['multiple_choice', 'multi_select', 'true_false', 'fill_blanks', 'classify'],
+    multi_select: ['multi_select', 'multiple_choice', 'true_false', 'fill_blanks', 'classify'],
+    fill_blanks: ['fill_blanks', 'multiple_choice', 'true_false', 'match_pairs', 'multi_select'],
+    classify: ['classify', 'multiple_choice', 'true_false', 'fill_blanks', 'match_pairs'],
+    match_pairs: ['match_pairs', 'multiple_choice', 'true_false', 'fill_blanks', 'classify'],
+    highlight_words: ['highlight_words', 'multiple_choice', 'true_false', 'fill_blanks', 'classify'],
+    tag_segments: ['tag_segments', 'multiple_choice', 'true_false', 'fill_blanks', 'match_pairs'],
+    mix_colors: ['mix_colors', 'multiple_choice', 'true_false', 'fill_blanks', 'classify']
+  };
+
+  const EXERCISE_MODE_LABELS = {
+    multiple_choice: 'Opción múltiple',
+    multi_select: 'Selección múltiple',
+    true_false: 'Verdadero o falso',
+    fill_blanks: 'Completar',
+    classify: 'Clasificación',
+    match_pairs: 'Relacionar',
+    highlight_words: 'Marcar palabras',
+    tag_segments: 'Identificar recursos',
+    mix_colors: 'Mezclar colores'
+  };
+
+  function activityFacts(activity) {
+    if (activity.type === 'multiple_choice') {
+      const correct = activity.options[activity.correct];
+      return [{
+        left: activity.prompt,
+        answer: correct.text,
+        distractors: activity.options
+          .filter((_, index) => index !== activity.correct)
+          .map((option) => option.text),
+        questionPrompt: activity.prompt,
+        clozePrefix: `La respuesta a «${activity.prompt}» es `,
+        statementFor: (value) => `La respuesta a «${activity.prompt}» es «${value}».`,
+        truth: true
+      }];
+    }
+
+    if (activity.type === 'multi_select') {
+      return activity.options.map((option, index) => ({
+        left: option.text,
+        answer: option.text,
+        questionPrompt: activity.prompt,
+        distractors: activity.options
+          .filter((_, otherIndex) => otherIndex !== index)
+          .map((other) => other.text),
+        clozePrefix: 'Una afirmación correcta es ',
+        statementFor: (value) => `La afirmación «${value}» es correcta.`,
+        truth: activity.correctIndices.includes(index)
+      }));
+    }
+
+    if (activity.type === 'fill_blanks') {
+      const allAnswers = activity.segments
+        .filter((segment) => typeof segment === 'object')
+        .map((segment) => segment.answer);
+      let blankIndex = 0;
+      return activity.segments
+        .filter((segment) => typeof segment === 'object')
+        .map((segment) => {
+          const currentIndex = blankIndex++;
+          let partIndex = 0;
+          const cloze = activity.segments.map((part) => {
+            if (typeof part === 'string') return part;
+            const text = partIndex === currentIndex ? '______' : part.answer;
+            partIndex++;
+            return text;
+          }).join('');
+          return {
+            left: cloze,
+            answer: segment.answer,
+            distractors: distinctStrings([
+              ...(activity.distractors || []),
+              ...allAnswers.filter((answer) => answer !== segment.answer)
+            ]),
+            clue: segment.clue || '',
+            clozePrefix: `${segment.clue ? `${segment.clue}: ` : ''}${cloze} → `,
+            questionPrompt: `Elegí la ficha que completa el fragmento: ${cloze}`,
+            statementFor: (value) => cloze.replace('______', value),
+            truth: true
+          };
+        });
+    }
+
+    if (activity.type === 'classify') {
+      return activity.items.map((item) => {
+        const category = activity.categories.find((entry) => entry.id === item.answer);
+        return {
+          left: item.label,
+          answer: category ? category.label : item.answer,
+          categoryId: item.answer,
+          categoryLabel: category ? category.label : item.answer,
+          distractors: activity.categories
+            .filter((entry) => entry.id !== item.answer)
+            .map((entry) => entry.label),
+          questionPrompt: `¿En qué categoría corresponde «${item.label}»?`,
+          clozePrefix: `«${item.label}» se clasifica como `,
+          statementFor: (value) => `«${item.label}» corresponde a «${value}».`,
+          truth: true
+        };
+      });
+    }
+
+    if (activity.type === 'match_pairs') {
+      return activity.pairs.map((pair) => ({
+        left: pair.left,
+        answer: pair.right,
+        distractors: activity.pairs
+          .filter((other) => other !== pair)
+          .map((other) => other.right),
+        questionPrompt: `¿Qué descripción corresponde a «${pair.left}»?`,
+        clozePrefix: `«${pair.left}» se relaciona con `,
+        statementFor: (value) => `«${pair.left}» se relaciona con «${value}».`,
+        truth: true
+      }));
+    }
+
+    if (activity.type === 'highlight_words') {
+      const labels = new Map(activity.brushes.map((brush) => [brush.id, brush.label]));
+      const facts = [];
+      activity.paragraphs.forEach((paragraph) => {
+        const markedWords = /\[\[([^\]|]+)\|([^\]]+)\]\]/g;
+        let match;
+        while ((match = markedWords.exec(paragraph)) !== null) {
+          const word = match[1];
+          const categoryId = match[2];
+          facts.push({
+            left: word,
+            answer: labels.get(categoryId) || categoryId,
+            categoryId,
+            categoryLabel: labels.get(categoryId) || categoryId,
+            distractors: activity.brushes
+              .filter((brush) => brush.id !== categoryId && brush.id !== 'clear')
+              .map((brush) => brush.label),
+            questionPrompt: `¿Con qué pincel se marca «${word}»?`,
+            clozePrefix: `«${word}» se marca con `,
+            statementFor: (value) => `La palabra «${word}» se marca con «${value}».`,
+            truth: true
+          });
+        }
+      });
+      return facts;
+    }
+
+    if (activity.type === 'tag_segments') {
+      const labels = new Map(activity.tags.map((tag) => [tag.id, tag.label]));
+      return activity.segments.map((segment) => ({
+        left: segment.text,
+        answer: labels.get(segment.answer) || segment.answer,
+        categoryId: segment.answer,
+        categoryLabel: labels.get(segment.answer) || segment.answer,
+        distractors: activity.tags
+          .filter((tag) => tag.id !== segment.answer)
+          .map((tag) => tag.label),
+        questionPrompt: `¿Qué recurso explicativo aparece en este fragmento?`,
+        clozePrefix: `El fragmento «${segment.text}» usa el recurso `,
+        statementFor: (value) => `El fragmento «${segment.text}» usa «${value}».`,
+        truth: true
+      }));
+    }
+
+    if (activity.type === 'mix_colors') {
+      return activity.mixes.map((mix) => ({
+        left: `${mix.aName} + ${mix.bName}`,
+        answer: mix.answerName,
+        distractors: mix.choices
+          .filter((choice) => choice.name !== mix.answerName)
+          .map((choice) => choice.name),
+        questionPrompt: `¿Qué color se forma al mezclar ${mix.aName} y ${mix.bName}?`,
+        clozePrefix: `${mix.aName} + ${mix.bName} = `,
+        statementFor: (value) => `${mix.aName} + ${mix.bName} = ${value}.`,
+        truth: true
+      }));
+    }
+
+    return [];
+  }
+
+  function distinctStrings(values) {
+    return Array.from(new Set(values.filter(Boolean)));
+  }
+
+  function makeModeActivity(activity, mode, version, subjectId) {
+    if (mode === activity.type) return activity;
+    const facts = activityFacts(activity);
+    if (!facts.length) return activity;
+
+    const base = {
+      num: activity.num,
+      tag: `${activity.tag} • ${EXERCISE_MODE_LABELS[mode]}`,
+      hint: activity.hint || '',
+      explanation: activity.explanation || '',
+      svg: activity.svg || ''
+    };
+
+    if (mode === 'multiple_choice') {
+      const fact = facts[version % facts.length];
+      const wrongValues = distinctStrings([
+        ...(fact.distractors || []),
+        ...facts.filter((entry) => entry !== fact).map((entry) => entry.answer),
+        ...getWrongOptionPool(subjectId).map((option) => option.text)
+      ]).filter((value) => value !== fact.answer);
+      const wrongOptions = selectVariantItems(
+        wrongValues.map((text) => ({ text })),
+        Math.min(3, wrongValues.length),
+        version
+      );
+      const options = permutationAt(
+        [{ text: fact.answer }].concat(wrongOptions),
+        version
+      );
+      return {
+        ...base,
+        type: 'multiple_choice',
+        prompt: fact.questionPrompt || `Elegí la respuesta correcta para «${fact.left}».`,
+        subprompt: 'Elegí una sola respuesta.',
+        options,
+        correct: options.findIndex((option) => option.text === fact.answer)
+      };
+    }
+
+    if (mode === 'multi_select') {
+      let options;
+      let correctTexts;
+      let prompt;
+      if (activity.type === 'multiple_choice') {
+        const correct = activity.options[activity.correct];
+        const secondCorrect = { text: `La respuesta correcta es: ${correct.text}` };
+        const wrongOptions = activity.options.filter((_, index) => index !== activity.correct);
+        options = [correct, secondCorrect].concat(wrongOptions);
+        correctTexts = [correct.text, secondCorrect.text];
+        prompt = `Marcá las dos formulaciones correctas sobre: ${activity.prompt}`;
+      } else {
+        const correctFacts = facts.filter((fact) => fact.truth !== false);
+        const selectedFacts = selectVariantItems(correctFacts, Math.min(2, correctFacts.length), version);
+        const statements = selectedFacts.map((fact) => fact.statementFor(fact.answer));
+        const correctStatements = new Set(statements);
+        const wrongStatements = [];
+        facts.forEach((fact) => {
+          if (wrongStatements.length >= 3) return;
+          const wrongValue = (fact.distractors || []).find((value) => value !== fact.answer);
+          if (wrongValue) wrongStatements.push(fact.statementFor(wrongValue));
+        });
+        options = statements.map((text) => ({ text })).concat(
+          selectVariantItems(
+            distinctStrings(wrongStatements.filter((text) => !correctStatements.has(text))).map((text) => ({ text })),
+            Math.min(3, wrongStatements.length),
+            version
+          )
+        );
+        correctTexts = statements;
+        prompt = 'Marcá todas las afirmaciones que expresan correctamente el contenido del ejercicio.';
+      }
+      options = permutationAt(options, version);
+      return {
+        ...base,
+        type: 'multi_select',
+        prompt,
+        subprompt: 'Seleccioná todas las afirmaciones correctas.',
+        options,
+        correctIndices: options
+          .map((option, index) => correctTexts.includes(option.text) ? index : -1)
+          .filter((index) => index !== -1)
+      };
+    }
+
+    if (mode === 'true_false') {
+      const items = [];
+      let orderedFacts = permutationAt(facts, version);
+      if (activity.type === 'multi_select') {
+        const trueFacts = selectVariantItems(facts.filter((fact) => fact.truth), 2, version);
+        const falseFacts = selectVariantItems(facts.filter((fact) => !fact.truth), 2, version);
+        orderedFacts = permutationAt(trueFacts.concat(falseFacts), version);
+      }
+      for (const fact of orderedFacts) {
+        if (fact.truth !== undefined && activity.type === 'multi_select') {
+          items.push({
+            statement: fact.statementFor(fact.answer),
+            answer: fact.truth
+          });
+        } else {
+          items.push({
+            statement: fact.statementFor(fact.answer),
+            answer: true
+          });
+          const wrongValue = (fact.distractors || []).find((value) => value !== fact.answer);
+          if (wrongValue) {
+            items.push({
+              statement: fact.statementFor(wrongValue),
+              answer: false
+            });
+          }
+        }
+        if (items.length >= 4) break;
+      }
+      return {
+        ...base,
+        type: 'true_false',
+        prompt: 'Leé cada afirmación y decidí si es verdadera o falsa.',
+        subprompt: 'Clasificá todas las afirmaciones.',
+        items
+      };
+    }
+
+    if (mode === 'fill_blanks') {
+      const selectedFacts = selectVariantItems(facts, Math.min(4, facts.length), version);
+      const segments = [];
+      selectedFacts.forEach((fact, index) => {
+        if (index) segments.push('  •  ');
+        segments.push(fact.clozePrefix || `${fact.left} → `);
+        segments.push({ answer: fact.answer });
+      });
+      const wrongValues = distinctStrings([
+        ...facts.flatMap((fact) => fact.distractors || []),
+        ...getWrongOptionPool(subjectId).map((option) => option.text)
+      ]).filter((value) => !selectedFacts.some((fact) => fact.answer === value));
+      return {
+        ...base,
+        type: 'fill_blanks',
+        prompt: activity.prompt || 'Completá las respuestas con las fichas.',
+        subprompt: 'Completá la respuesta con las fichas; cada espacio evalúa una idea del tema.',
+        segments,
+        distractors: selectVariantItems(wrongValues, Math.min(3, wrongValues.length), version)
+      };
+    }
+
+    if (mode === 'match_pairs') {
+      const byAnswer = [];
+      const seenAnswers = new Set();
+      facts.forEach((fact) => {
+        if (fact.answer && !seenAnswers.has(fact.answer)) {
+          seenAnswers.add(fact.answer);
+          byAnswer.push(fact);
+        }
+      });
+      const selectedFacts = selectVariantItems(byAnswer, Math.min(6, byAnswer.length), version);
+      if (selectedFacts.length < 2) return activity;
+      return {
+        ...base,
+        type: 'match_pairs',
+        prompt: 'Relacioná cada ejemplo con la respuesta que le corresponde.',
+        subprompt: 'Uní cada elemento de la izquierda con su pareja.',
+        pairs: selectedFacts.map((fact) => ({
+          left: fact.left,
+          right: fact.answer
+        }))
+      };
+    }
+
+    if (mode === 'classify') {
+      if (activity.type === 'highlight_words' || activity.type === 'tag_segments') {
+        const categorySource = activity.type === 'highlight_words' ? activity.brushes : activity.tags;
+        const categories = categorySource
+          .filter((category) => category.id !== 'clear')
+          .map((category) => ({ id: category.id, label: category.label }));
+        return {
+          ...base,
+          type: 'classify',
+          prompt: 'Clasificá cada ejemplo según la categoría que le corresponde.',
+          subprompt: 'Elegí una categoría para cada elemento.',
+          categories,
+          items: facts.map((fact) => ({ label: fact.left, answer: fact.categoryId }))
+        };
+      }
+
+      if (activity.type === 'mix_colors') {
+        const categories = [
+          { id: 'secundario', label: 'Color secundario' },
+          { id: 'terciario', label: 'Color terciario' }
+        ];
+        return {
+          ...base,
+          type: 'classify',
+          prompt: 'Clasificá el resultado de cada mezcla.',
+          subprompt: 'Decidí si el color resultante es secundario o terciario.',
+          categories,
+          items: activity.mixes.map((mix) => ({
+            label: `${mix.aName} + ${mix.bName} = ${mix.answerName}`,
+            answer: ['Naranja', 'Verde', 'Violeta'].includes(mix.answerName) ? 'secundario' : 'terciario'
+          }))
+        };
+      }
+
+      if (activity.type === 'multiple_choice' || activity.type === 'multi_select') {
+        const correctTexts = activity.type === 'multiple_choice'
+          ? new Set([activity.options[activity.correct].text])
+          : new Set(activity.correctIndices.map((index) => activity.options[index].text));
+        return {
+          ...base,
+          type: 'classify',
+          prompt: 'Clasificá las opciones según respondan correctamente o no a la pregunta.',
+          subprompt: activity.prompt,
+          categories: [
+            { id: 'correcta', label: '✅ Respuesta correcta' },
+            { id: 'distractor', label: '❌ No corresponde' }
+          ],
+          items: activity.options.map((option) => ({
+            label: option.text,
+            answer: correctTexts.has(option.text) ? 'correcta' : 'distractor'
+          }))
+        };
+      }
+
+      const items = [];
+      facts.forEach((fact) => {
+        items.push({
+          label: `${fact.left} → ${fact.answer}`,
+          answer: 'correcta'
+        });
+        const wrongValue = (fact.distractors || []).find((value) => value !== fact.answer);
+        if (wrongValue) {
+          items.push({
+            label: `${fact.left} → ${wrongValue}`,
+            answer: 'incorrecta'
+          });
+        }
+      });
+      return {
+        ...base,
+        type: 'classify',
+        prompt: 'Clasificá cada relación como correcta o incorrecta.',
+        subprompt: 'Revisá el contenido de cada relación antes de elegir.',
+        categories: [
+          { id: 'correcta', label: '✅ Relación correcta' },
+          { id: 'incorrecta', label: '❌ Relación incorrecta' }
+        ],
+        items: items.slice(0, 6)
+      };
+    }
+
+    return activity;
+  }
+
+  function variantActivity(sourceActivity, version, subjectId) {
+    const activity = contentVariantActivity(sourceActivity, version, subjectId);
+    const sequence = EXERCISE_MODE_SEQUENCES[activity.type] || [activity.type];
+    return makeModeActivity(activity, sequence[version % sequence.length], version, subjectId);
+  }
+
+  function nextActivityVersion(subjectId, activityNum) {
+    const key = `${subjectId}-${activityNum}`;
+    const history = nav.activityVersions[key] || { seen: [], last: null };
+    const seen = history.seen.length < 5 ? history.seen : [];
+    const available = [0, 1, 2, 3, 4].filter((version) => (
+      !seen.includes(version) && version !== history.last
+    ));
+    const version = available[Math.floor(Math.random() * available.length)];
+    nav.activityVersions[key] = { seen: seen.concat(version), last: version };
+    return version;
+  }
+
+  function initQuestionState(sourceActivity, version) {
+    const activity = variantActivity(sourceActivity, version, nav.subjectId);
     qState = {
+      activity,
+      version,
       checked: false,
       isCorrect: false,
       showHint: false,
@@ -142,6 +876,7 @@
       wordTags: {}, // tokenIdx -> brushId
       parsedTokens: [],
       classifyAnswers: {}, // itemIdx -> catId
+      trueFalseAnswers: {},
       matchRightList: [],
       matchSelectedLeft: null,
       matchPairs: {}, // leftIdx -> rightIdx
@@ -158,7 +893,7 @@
         text,
         used: false
       }));
-      qState.wordBank = shuffleArray(bankItems);
+      qState.wordBank = permutationAt(bankItems, version);
     }
 
     if (activity.type === 'highlight_words') {
@@ -183,8 +918,9 @@
     }
 
     if (activity.type === 'match_pairs') {
-      qState.matchRightList = shuffleArray(
-        activity.pairs.map((p, idx) => ({ origIdx: idx, text: p.right }))
+      qState.matchRightList = permutationAt(
+        activity.pairs.map((p, idx) => ({ origIdx: idx, text: p.right })),
+        activity.variantRightOrder
       );
     }
   }
@@ -205,8 +941,36 @@
     nav.sessionAiLoading = false;
     nav.sessionAiError = null;
     const act = getCurrentActivity();
-    initQuestionState(act);
+    initQuestionState(act, nextActivityVersion(subjectId, act.num));
     render();
+  }
+
+  function startChallenge(subjectId) {
+    const subj = window.APP.subjects[subjectId];
+    if (!subj) return;
+    nav.view = 'play';
+    nav.subjectId = subjectId;
+    nav.missionId = 'challenge';
+    nav.queue = shuffleArray(subj.activities.map((activity) => activity.num));
+    nav.queueIdx = 0;
+    nav.sessionXp = 0;
+    nav.sessionCorrect = 0;
+    nav.sessionMistakes = [];
+    nav.sessionAiReport = null;
+    nav.sessionAiLoading = false;
+    nav.sessionAiError = null;
+    nav.sessionAiServerConfigured = null;
+    nav.sessionAiServerChecking = false;
+    const act = getCurrentActivity();
+    initQuestionState(act, nextActivityVersion(subjectId, act.num));
+    render();
+  }
+
+  function getCurrentMission(subject) {
+    if (nav.missionId === 'challenge') {
+      return { title: `Desafío completo • ${nav.queue.length} preguntas` };
+    }
+    return subject.missions.find((mission) => mission.id === nav.missionId);
   }
 
   function getCurrentActivity() {
@@ -226,6 +990,32 @@
     else if (nav.view === 'sim-exam-setup') renderSimExamSetup(root);
     else if (nav.view === 'sim-exam') renderSimExam(root);
     else if (nav.view === 'sim-exam-results') renderSimExamResults(root);
+
+    const notice = storageNoticeHtml();
+    if (notice) root.insertAdjacentHTML('afterbegin', notice);
+  }
+
+  function storageNoticeHtml() {
+    if (nav.persistenceError) {
+      return `<div class="ai-note storage-notice" style="background:#fee2e2;border-color:#fca5a5;color:#7f1d1d">
+        ⚠️ ${escapeHtml(nav.persistenceError)} No cierres esta página hasta confirmar que se guardó el progreso.
+      </div>`;
+    }
+
+    const storage = window.APP.db && window.APP.db.getStorageStatus
+      ? window.APP.db.getStorageStatus()
+      : { mode: 'checking', message: '' };
+    if (storage.mode === 'local') {
+      return `<div class="ai-note storage-notice" style="background:#fff7ed;border-color:#fdba74;color:#9a3412">
+        ⚠️ ${escapeHtml(storage.message)} En Vercel, configurá Supabase para compartir los perfiles entre dispositivos.
+      </div>`;
+    }
+    if (storage.mode === 'cloud' && (nav.view === 'login' || nav.view === 'home')) {
+      return `<div class="ai-note storage-notice" style="background:#eff6ff;border-color:#93c5fd;color:#1e3a8a">
+        ☁️ Perfiles sincronizados. El acceso es solo por nombre; cualquiera que lo conozca puede abrir ese perfil.
+      </div>`;
+    }
+    return '';
   }
 
   function renderLogin(root) {
@@ -309,20 +1099,33 @@
       const nameVal = input.value.trim();
       if (!nameVal) return;
       window.APP.sound.success();
-      state = await window.APP.db.loginOrCreate(nameVal, selectedAvatar);
-      await refreshStudentCache();
-      nav.view = 'home';
-      render();
+      try {
+        state = await window.APP.db.loginOrCreate(nameVal, selectedAvatar);
+        if (!state) throw new Error('Ingresá un nombre válido de hasta 28 caracteres.');
+        await refreshStudentCache();
+        nav.persistenceError = null;
+        nav.view = 'home';
+        render();
+      } catch (err) {
+        nav.persistenceError = err.message || 'No se pudo iniciar sesión.';
+        render();
+      }
     });
 
     root.querySelectorAll('[data-pick-student]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         window.APP.sound.click();
-        const picked = await window.APP.db.getStudent(btn.dataset.pickStudent);
-        if (picked) {
-          window.APP.db.setLastStudentId(picked.id);
-          state = picked;
-          nav.view = 'home';
+        try {
+          const picked = await window.APP.db.getStudent(btn.dataset.pickStudent);
+          if (picked) {
+            window.APP.db.setLastStudentId(picked.id);
+            state = picked;
+            nav.persistenceError = null;
+            nav.view = 'home';
+            render();
+          }
+        } catch (err) {
+          nav.persistenceError = err.message || 'No se pudo abrir el perfil.';
           render();
         }
       });
@@ -659,6 +1462,10 @@
         </div>
         <button class="btn btn-soft" id="btn-subj-guide">📖 Guía Rápida de Repaso</button>
       </div>
+      <div class="challenge-entry">
+        <button class="btn ${subj.btnClass}" id="btn-start-challenge">⚡ Desafío: las 20 preguntas</button>
+        <span>Una pregunta de cada tema, en orden aleatorio y con ejercicios variados.</span>
+      </div>
       <section class="missions-grid">${missionsHtml}</section>
     `;
 
@@ -671,6 +1478,11 @@
     document.getElementById('btn-subj-guide').addEventListener('click', () => {
       window.APP.sound.click();
       openGuideModal(subj.id);
+    });
+
+    document.getElementById('btn-start-challenge').addEventListener('click', () => {
+      window.APP.sound.click();
+      startChallenge(subj.id);
     });
 
     root.querySelectorAll('[data-start-mission]').forEach((btn) => {
@@ -690,8 +1502,8 @@
 
   function renderPlay(root) {
     const subj = window.APP.subjects[nav.subjectId];
-    const mission = subj.missions.find((m) => m.id === nav.missionId);
-    const act = getCurrentActivity();
+    const mission = getCurrentMission(subj);
+    const act = qState.activity;
 
     const dotsHtml = nav.queue.map((qNum, i) => {
       let cls = 'step-dot';
@@ -769,7 +1581,8 @@
       `;
     }
     const isLast = nav.queueIdx >= nav.queue.length - 1;
-    return `<button class="btn btn-ok" id="btn-next">${isLast ? '🏆 ¡Terminar Misión!' : 'Siguiente Desafío ➔'}</button>`;
+    const finishLabel = nav.missionId === 'challenge' ? '🏁 ¡Terminar Desafío!' : '🏆 ¡Terminar Misión!';
+    return `<button class="btn btn-ok" id="btn-next">${isLast ? finishLabel : 'Siguiente Desafío ➔'}</button>`;
   }
 
   function bindActionButtons(act) {
@@ -781,9 +1594,7 @@
     if (btnRetry) {
       btnRetry.addEventListener('click', () => {
         window.APP.sound.click();
-        qState.checked = false;
-        qState.isCorrect = false;
-        qState.feedbackMsg = '';
+        initQuestionState(getCurrentActivity(), nextActivityVersion(nav.subjectId, act.num));
         render();
       });
     }
@@ -793,7 +1604,8 @@
         window.APP.sound.click();
         if (nav.queueIdx < nav.queue.length - 1) {
           nav.queueIdx++;
-          initQuestionState(getCurrentActivity());
+          const nextActivity = getCurrentActivity();
+          initQuestionState(nextActivity, nextActivityVersion(nav.subjectId, nextActivity.num));
           render();
         } else {
           nav.view = 'celebrate';
@@ -1009,8 +1821,36 @@
       }
     }
 
-    else if (act.type === 'classify') {
+    else if (act.type === 'true_false') {
       container.innerHTML = `<div class="classify-list">
+        ${act.items.map((item, idx) => {
+          const chosen = qState.trueFalseAnswers[idx];
+          const rowCls = qState.checked
+            ? `classify-row ${chosen === item.answer ? 'correct' : 'wrong'}`
+            : 'classify-row';
+          return `
+            <div class="${rowCls}">
+              <div class="classify-item-label"><span>${item.statement}</span></div>
+              <div class="classify-choices">
+                <button class="mini-pill ${chosen === true ? 'active' : ''}" data-tf-item="${idx}" data-tf-answer="true" ${qState.checked ? 'disabled' : ''}>✅ Verdadero</button>
+                <button class="mini-pill ${chosen === false ? 'active' : ''}" data-tf-item="${idx}" data-tf-answer="false" ${qState.checked ? 'disabled' : ''}>❌ Falso</button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>`;
+
+      container.querySelectorAll('[data-tf-item]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          window.APP.sound.click();
+          qState.trueFalseAnswers[Number(btn.dataset.tfItem)] = btn.dataset.tfAnswer === 'true';
+          renderActivityBody(act, container);
+        });
+      });
+    }
+
+    else if (act.type === 'classify') {
+      container.innerHTML = `<div class="classify-list ${act.variantLayout ? 'variant-grid' : ''}">
         ${act.items.map((item, idx) => {
           const chosen = qState.classifyAnswers[idx];
           let rowCls = 'classify-row';
@@ -1232,6 +2072,15 @@
       }
     }
 
+    else if (act.type === 'true_false') {
+      if (Object.keys(qState.trueFalseAnswers).length < act.items.length) {
+        alert('Respondé verdadero o falso en todas las afirmaciones antes de comprobar.');
+        return;
+      }
+      ok = act.items.every((item, idx) => qState.trueFalseAnswers[idx] === item.answer);
+      msg = ok ? randomCheer() : 'Revisá las afirmaciones marcadas en rojo y volvé a intentarlo.';
+    }
+
     else if (act.type === 'classify') {
       if (Object.keys(qState.classifyAnswers).length < act.items.length) {
         alert('Clasificá todos los elementos antes de comprobar.');
@@ -1264,7 +2113,7 @@
 
     else if (act.type === 'mix_colors') {
       if (Object.keys(qState.mixAnswers).length < act.mixes.length) {
-        alert('Completá las 3 mezclas de colores.');
+        alert(`Completá las ${act.mixes.length} mezclas de colores.`);
         return;
       }
       ok = act.mixes.every((m, idx) => qState.mixAnswers[idx] === m.answerName);
@@ -1333,6 +2182,21 @@
       return {
         studentAnswer: sel.join(', ') || 'Ninguna',
         correctAnswer: cor.join(', ')
+      };
+    }
+    if (act.type === 'true_false') {
+      const wrongItems = act.items
+        .map((item, idx) => {
+          const chosen = qState.trueFalseAnswers[idx];
+          if (chosen === item.answer) return null;
+          return `"${item.statement}" -> respondió "${chosen === undefined ? 'sin responder' : chosen ? 'Verdadero' : 'Falso'}" (era "${item.answer ? 'Verdadero' : 'Falso'}")`;
+        })
+        .filter(Boolean);
+      return {
+        studentAnswer: wrongItems.slice(0, 3).join('; ') || 'Clasificación incompleta',
+        correctAnswer: act.items
+          .map((item) => `"${item.statement}" es ${item.answer ? 'Verdadero' : 'Falso'}`)
+          .join('; ')
       };
     }
     if (act.type === 'fill_blanks') {
@@ -1447,9 +2311,9 @@
 
   function renderCelebrate(root) {
     const subj = window.APP.subjects[nav.subjectId];
-    const mission = subj.missions.find((m) => m.id === nav.missionId);
+    const mission = getCurrentMission(subj);
     const mIdx = subj.missions.findIndex((m) => m.id === nav.missionId);
-    const nextMission = subj.missions[mIdx + 1];
+    const nextMission = nav.missionId === 'challenge' ? null : subj.missions[mIdx + 1];
     const mistakes = nav.sessionMistakes || [];
     const localKey = !!(window.APP.ai && window.APP.ai.getConfig().apiKey);
     const hasKey = localKey || nav.sessionAiServerConfigured === true;
@@ -1546,7 +2410,7 @@
     root.innerHTML = `
       <div class="celebration-card" style="max-width:760px">
         <div class="celebration-emoji">🏆🎉</div>
-        <h2>¡Misión Completada!</h2>
+        <h2>${nav.missionId === 'challenge' ? '¡Desafío completado!' : '¡Misión Completada!'}</h2>
         <p style="font-size:1.08rem;color:#475569;font-weight:700">
           Terminaste <strong>${mission.title}</strong> de ${subj.title}.
         </p>
@@ -1716,21 +2580,36 @@
       const nameVal = input.value.trim();
       if (!nameVal) return;
       window.APP.sound.success();
-      state = await window.APP.db.loginOrCreate(nameVal);
-      await refreshStudentCache();
-      nav.view = 'home';
-      closeModal();
-      render();
+      try {
+        state = await window.APP.db.loginOrCreate(nameVal);
+        if (!state) throw new Error('Ingresá un nombre válido de hasta 28 caracteres.');
+        await refreshStudentCache();
+        nav.persistenceError = null;
+        nav.view = 'home';
+        closeModal();
+        render();
+      } catch (err) {
+        nav.persistenceError = err.message || 'No se pudo iniciar sesión.';
+        closeModal();
+        render();
+      }
     });
 
     document.querySelectorAll('[data-switch-student]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         window.APP.sound.click();
-        const picked = await window.APP.db.getStudent(btn.dataset.switchStudent);
-        if (picked) {
-          window.APP.db.setLastStudentId(picked.id);
-          state = picked;
-          nav.view = 'home';
+        try {
+          const picked = await window.APP.db.getStudent(btn.dataset.switchStudent);
+          if (picked) {
+            window.APP.db.setLastStudentId(picked.id);
+            state = picked;
+            nav.persistenceError = null;
+            nav.view = 'home';
+            closeModal();
+            render();
+          }
+        } catch (err) {
+          nav.persistenceError = err.message || 'No se pudo abrir el perfil.';
           closeModal();
           render();
         }
@@ -1742,14 +2621,21 @@
         const targetId = btn.dataset.delStudent;
         const st = cachedStudents.find((s) => s.id === targetId);
         if (!confirm(`¿Borrar el perfil y progreso de "${st ? st.name : targetId}"?`)) return;
-        await window.APP.db.deleteStudent(targetId);
-        if (state.id === targetId) {
-          state = emptyState();
-          nav.view = 'login';
+        try {
+          await window.APP.db.deleteStudent(targetId);
+          await refreshStudentCache();
+          if (state.id === targetId) {
+            state = emptyState();
+            nav.view = 'login';
+            closeModal();
+            render();
+          } else {
+            openStudentsModal();
+          }
+        } catch (err) {
+          nav.persistenceError = err.message || 'No se pudo borrar el perfil.';
           closeModal();
           render();
-        } else {
-          openStudentsModal();
         }
       });
     });
@@ -2031,14 +2917,18 @@
       if (e.target.id === 'modal-backdrop') closeModal();
     });
 
-    await refreshStudentCache();
-    const lastId = window.APP.db ? window.APP.db.getLastStudentId() : null;
-    if (lastId) {
-      const found = await window.APP.db.getStudent(lastId);
-      if (found) {
-        state = found;
-        nav.view = 'home';
+    try {
+      await refreshStudentCache();
+      const lastId = window.APP.db ? window.APP.db.getLastStudentId() : null;
+      if (lastId) {
+        const found = await window.APP.db.getStudent(lastId);
+        if (found) {
+          state = found;
+          nav.view = 'home';
+        }
       }
+    } catch (err) {
+      nav.persistenceError = err.message || 'No se pudo cargar el almacenamiento de perfiles.';
     }
     render();
   });

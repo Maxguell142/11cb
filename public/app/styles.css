@@ -431,6 +431,16 @@ button {
   gap: 18px;
 }
 
+.challenge-entry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 18px 0;
+  color: var(--text-muted);
+  font-weight: 700;
+}
+
 .mission-card {
   background: var(--surface);
   border-radius: 22px;
@@ -845,6 +855,16 @@ button {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.classify-list.variant-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+
+.variant-grid .classify-row {
+  align-items: flex-start;
+  flex-direction: column;
 }
 
 .classify-row {
